@@ -29,6 +29,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { registerSubgit } from "./lib/subgit.ts";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
 // Global pi-riff behavior: compact tools, focused footer data, session naming, and clipboard images.
@@ -3194,6 +3195,7 @@ function installGenericDuration(): void {
 }
 
 export default function (pi: ExtensionAPI) {
+	registerSubgit(pi);
 	installGenericFallbackCompaction();
 	installGenericDuration();
 	installMinimalToolRendering();
