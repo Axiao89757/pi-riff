@@ -54,6 +54,16 @@ export function registerSubgit(pi: ExtensionAPI) {
   const visibilityEntry = 'riff-subgit-visibility';
   const hash = (s: string) => createHash('sha256').update(s).digest('hex');
   const store = (cwd: string) => join(getAgentDir(), 'pi-riff', 'subgit', hash(cwd));
+  const visibilityFile = (cwd: string, name: string) => join(store(cwd), `${hash(name)}.visibility`);
+  async function loadVisibility(cwd: string, name: string) {
+    try {
+      const value = await readFile(visibilityFile(cwd, name), 'utf8');
+      if (value === 'hidden') hidden.add(name); else hidden.delete(name);
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      hidden.delete(name);
+    }
+  }
   async function loadAlias(cwd: string, name: string) {
     try {
       const alias = clean(await readFile(join(store(cwd), hash(name)), 'utf8'));
@@ -67,10 +77,12 @@ export function registerSubgit(pi: ExtensionAPI) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       const entries = await readdir(ctx.cwd, { withFileTypes: true }).catch(() => []);
-      const dirs = entries.filter(e => e.isDirectory() && e.name !== '.git' && !hidden.has(e.name)).map(e => e.name).sort();
+      const dirs = entries.filter(e => e.isDirectory() && e.name !== '.git').map(e => e.name).sort();
       const rows: NonNullable<Awaited<ReturnType<typeof inspect>>>[] = [];
       for (let i = 0; active && i < dirs.length; i += 4) {
         for (const row of await Promise.all(dirs.slice(i, i + 4).map(async name => {
+          await loadVisibility(ctx.cwd, name).catch(() => {});
+          if (hidden.has(name)) return;
           const row = await inspect(ctx.cwd, name);
           if (!row) return;
           await loadAlias(ctx.cwd, name).catch(() => {});
@@ -100,6 +112,7 @@ export function registerSubgit(pi: ExtensionAPI) {
   pi.on('resources_discover', async (_, ctx) => {
     hidden.clear();
     aliases.clear();
+    const oldVisibility = new Map<string, boolean>();
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type !== 'custom' || (entry.customType !== visibilityEntry && entry.customType !== aliasEntry)) continue;
       const data: unknown = entry.data;
@@ -111,15 +124,17 @@ export function registerSubgit(pi: ExtensionAPI) {
         }
         continue;
       }
-      if (!('hidden' in data)) continue;
-      if (data.hidden === true) hidden.add(data.name);
-      else if (data.hidden === false) hidden.delete(data.name);
+      if ('hidden' in data && typeof data.hidden === 'boolean') oldVisibility.set(data.name, data.hidden);
     }
     // Import old session-only aliases once; never overwrite newer shared choices.
-    if (aliases.size) {
+    if (aliases.size || oldVisibility.size) {
       await mkdir(store(ctx.cwd), { recursive: true, mode: 0o700 });
-      for (const [name, alias] of aliases) {
-        try { await writeFile(join(store(ctx.cwd), hash(name)), alias, { flag: 'wx', mode: 0o600 }); }
+      const imports = [
+        ...Array.from(aliases, ([name, alias]) => [join(store(ctx.cwd), hash(name)), alias]),
+        ...Array.from(oldVisibility, ([name, hide]) => [visibilityFile(ctx.cwd, name), hide ? 'hidden' : 'shown']),
+      ];
+      for (const [path, value] of imports) {
+        try { await writeFile(path, value, { flag: 'wx', mode: 0o600 }); }
         catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error; }
       }
     }
@@ -135,8 +150,11 @@ export function registerSubgit(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const arg = args.trim();
       const setHidden = async (name: string, hiding: boolean) => {
-        if (hidden.has(name) === hiding) return;
-        pi.appendEntry(visibilityEntry, { cwd: ctx.cwd, name, hidden: hiding });
+        const dir = store(ctx.cwd);
+        const temp = join(dir, randomUUID());
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(temp, hiding ? 'hidden' : 'shown', { mode: 0o600 });
+        await rename(temp, visibilityFile(ctx.cwd, name));
         if (hiding) hidden.add(name); else hidden.delete(name);
         await start(ctx);
       };
@@ -147,7 +165,7 @@ export function registerSubgit(pi: ExtensionAPI) {
         const names = (await Promise.all(dirs.filter(d => d.isDirectory() && d.name !== '.git').map(async d =>
           await lstat(join(ctx.cwd, d.name, '.git')).catch(() => undefined) ? d.name : undefined
         ))).filter((n): n is string => n !== undefined).sort();
-        await Promise.all(names.map(name => loadAlias(ctx.cwd, name)));
+        await Promise.all(names.flatMap(name => [loadAlias(ctx.cwd, name), loadVisibility(ctx.cwd, name)]));
         const settings = () => ctx.ui.custom<'alias' | undefined>((tui, theme, _kb, done) => {
           const items: SettingItem[] = names.map((name, i) => ({ id: String(i), label: aliases.has(name) ? `${aliases.get(name)} · ${clean(name)}` : clean(name), currentValue: hidden.has(name) ? '☐' : '☑', values: ['☐', '☑'] }));
           if (names.length) items.push({ id: 'alias', label: '设置仓库简称…', currentValue: '', values: [''] });
